@@ -87,6 +87,7 @@ runs:
       with:
         ref: ${{ inputs.ref }}
         repo: ${{ inputs.repo }}
+        sha: ${{ inputs.sha }}
         pr-base-sha: ${{ inputs.pr-base-sha }}
         checkout-path: ${{ inputs.checkout-path }}
         build-path: ${{ inputs.build-path }}
@@ -98,6 +99,7 @@ runs:
       with:
         ref: ${{ inputs.ref }}
         repo: ${{ inputs.repo }}
+        sha: ${{ inputs.sha }}
         checkout-path: ${{ inputs.checkout-path }}
 
     - name: Standardize outputs

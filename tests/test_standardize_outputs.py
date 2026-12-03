@@ -127,6 +127,15 @@ class SnapshotTests(unittest.TestCase):
         self.lookup_pr.assert_called_once_with("Example/target", 1)
         self.lookup_commit.assert_not_called()
 
+    def test_nested_preparers_receive_the_caller_approved_sha(self) -> None:
+        """Carry approval through either preparer before nested pins are updated."""
+        action = (ROOT / "action.yaml").read_text()
+        for mode in ["check", "fix"]:
+            with self.subTest(mode=mode):
+                section = action.split(f"    - name: Prepare basic outputs ({mode} mode)\n", 1)[1]
+                section = section.split("\n    - name:", 1)[0]
+                self.assertRegex(section, r"(?m)^        sha: \$\{\{ inputs\.sha \}\}$")
+
     def test_missing_approval_moved_heads_and_overrides_fail_closed(self) -> None:
         """A metadata response cannot supply approval or change its identity."""
         for overrides in [
