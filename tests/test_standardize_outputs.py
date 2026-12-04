@@ -14,6 +14,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
 
+import yaml
+
 from standardize_outputs import (
     NoRedirect,
     github_get,
@@ -45,12 +47,14 @@ class SnapshotTests(unittest.TestCase):
             "INPUT_MODE": "check",
             "CHECK_IS_ACT": "false",
             "CHECK_REF": SHA,
+            "CHECK_SHA": SHA,
             "CHECK_REPO": "Example/target",
             "CHECK_BASE_SHA": BASE,
             "CHECK_PR_NUMBER": "",
             "CHECK_CHECKOUT_PATH": "target-src",
             "CHECK_BUILD_PATH": "target-build",
             "FIX_REF": "main",
+            "FIX_SHA": SHA,
             "FIX_REPO": "Example/target",
             "FIX_CHECKOUT_PATH": "target-src",
         }
@@ -59,14 +63,11 @@ class SnapshotTests(unittest.TestCase):
             "issue": {"number": 1, "pull_request": {}},
             "pull_request": {"number": 1, "head": self.head},
         }
-        self.lookup_commit = Mock(return_value=SHA)
         self.lookup_pr = Mock(return_value={"head": self.head})
 
     def resolve(self, overrides: dict[str, str]) -> dict[str, str]:
         """Run policy with mocked metadata, never a live GitHub token."""
-        return standardize_outputs(
-            self.inputs | overrides, self.payload, self.lookup_commit, self.lookup_pr
-        )
+        return standardize_outputs(self.inputs | overrides, self.payload, self.lookup_pr)
 
     def test_main_uses_the_original_repository_for_the_pr_lookup(self) -> None:
         """Exercise the API adapter and approval policy together without real credentials."""
@@ -105,7 +106,6 @@ class SnapshotTests(unittest.TestCase):
                 outputs = self.resolve({"INPUT_MODE": mode})
                 self.assertEqual(outputs["sha"], SHA)
                 self.assertEqual(outputs["ref"], SHA if mode == "check" else "main")
-        self.lookup_commit.assert_not_called()
         self.lookup_pr.assert_not_called()
 
     def test_format_all_and_nested_fix_calls_share_an_approved_tuple(self) -> None:
@@ -125,16 +125,68 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(outputs["pr_number"], "1")
         self.assertEqual(outputs["build_path"], "target-build")
         self.lookup_pr.assert_called_once_with("Example/target", 1)
-        self.lookup_commit.assert_not_called()
 
     def test_nested_preparers_receive_the_caller_approved_sha(self) -> None:
-        """Carry approval through either preparer before nested pins are updated."""
-        action = (ROOT / "action.yaml").read_text()
-        for mode in ["check", "fix"]:
+        """Consume outputs from SHA-aware preparers pinned to cohort candidate commits."""
+        action = yaml.safe_load((ROOT / "action.yaml").read_text())
+        expected = {
+            "check": (
+                "prepare_check",
+                "Framework-R-D/action-prepare-check-outputs@d75e6ce2fabb08de4ec832eabc0d1ad98e48c5d1",
+                "CHECK_SHA",
+            ),
+            "fix": (
+                "prepare_fix",
+                "Framework-R-D/action-prepare-fix-outputs@e73021dec6efbba78b5b6075566050d8ebdc1b02",
+                "FIX_SHA",
+            ),
+        }
+        steps = action["runs"]["steps"]
+        for mode, (identifier, pin, sha_variable) in expected.items():
             with self.subTest(mode=mode):
-                section = action.split(f"    - name: Prepare basic outputs ({mode} mode)\n", 1)[1]
-                section = section.split("\n    - name:", 1)[0]
-                self.assertRegex(section, r"(?m)^        sha: \$\{\{ inputs\.sha \}\}$")
+                step = next(step for step in steps if step.get("id") == identifier)
+                self.assertEqual(step["uses"], pin)
+                self.assertEqual(step["with"]["sha"], "${{ inputs.sha }}")
+                standardize = next(step for step in steps if step.get("id") == "prepare")
+                self.assertEqual(
+                    standardize["env"][sha_variable],
+                    f"${{{{ steps.{identifier}.outputs.sha }}}}",
+                )
+
+    def test_absent_comparison_base_fails_closed_to_run_detection(self) -> None:
+        """Do not let a skipped empty-base detector become a false negative."""
+        action = yaml.safe_load((ROOT / "action.yaml").read_text())
+        steps = action["runs"]["steps"]
+        detect = next(step for step in steps if step.get("id") == "detect")
+        self.assertIn("steps.prepare.outputs.base_sha != ''", detect["if"])
+        publish = next(step for step in steps if step.get("id") == "changes")
+        for base, detected, expected in [("", "", "true"), (BASE, "false", "false")]:
+            with self.subTest(base=base):
+                with tempfile.TemporaryDirectory(prefix="workflow-empty-base-") as tmp:
+                    output = Path(tmp) / "output"
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", publish["run"]],
+                        env={
+                            "PATH": os.environ["PATH"],
+                            "GITHUB_OUTPUT": str(output),
+                            "IS_ACT": "false",
+                            "INPUT_FILE_TYPE": "cpp",
+                            "INPUT_INCLUDE_GLOBS": "",
+                            "INPUT_BASE_SHA": base,
+                            "DETECT_HAS_CHANGES": detected,
+                        },
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text(), f"has_changes={expected}\n")
+
+    def test_prepared_sha_is_required_and_must_match_caller_approval(self) -> None:
+        """Require SHA-capable nested outputs and bind explicit caller approval."""
+        with self.assertRaises(ValueError):
+            self.resolve({"CHECK_SHA": ""})
+        with self.assertRaises(ValueError):
+            self.resolve({"INPUT_SHA": BASE})
 
     def test_missing_approval_moved_heads_and_overrides_fail_closed(self) -> None:
         """A metadata response cannot supply approval or change its identity."""
@@ -170,7 +222,12 @@ class SnapshotTests(unittest.TestCase):
             {"CHECK_REF": ""},
             {"CHECK_REPO": "X/y\rsha=spoof"},
             {"CHECK_CHECKOUT_PATH": "../outside"},
+            {"CHECK_CHECKOUT_PATH": " leading"},
+            {"CHECK_CHECKOUT_PATH": "trailing "},
+            {"CHECK_CHECKOUT_PATH": "\ufeffcheckout"},
+            {"INPUT_MODE": "fix", "FIX_CHECKOUT_PATH": "checkout\ufeff"},
             {"CHECK_BUILD_PATH": "target-src/build"},
+            {"CHECK_BUILD_PATH": "build\ufeff"},
             {"CHECK_IS_ACT": ""},
             {"CHECK_PR_NUMBER": "1\nref=evil"},
         ]:
@@ -181,7 +238,7 @@ class SnapshotTests(unittest.TestCase):
             self.resolve({"CHECK_CHECKOUT_PATH": "escape/source"})
 
     def test_manual_and_pr_snapshots_cannot_replace_approval(self) -> None:
-        """Resolve a manual branch once and reject mismatch with an explicit SHA."""
+        """Consume the preparer's single resolution and reject mismatched approval."""
         inputs = {
             "GITHUB_EVENT_NAME": "workflow_dispatch",
             "CHECK_REF": "feature",
@@ -189,7 +246,6 @@ class SnapshotTests(unittest.TestCase):
         }
         outputs = self.resolve(inputs)
         self.assertEqual((outputs["ref"], outputs["sha"]), ("feature", SHA))
-        self.lookup_commit.assert_called_once_with("Example/target", "feature")
         with self.assertRaises(ValueError):
             self.resolve(inputs | {"INPUT_SHA": "c" * 40})
         with self.assertRaises(ValueError):
@@ -277,6 +333,7 @@ class SnapshotTests(unittest.TestCase):
                     "IS_ACT": "false",
                     "INPUT_FILE_TYPE": "cpp",
                     "INPUT_INCLUDE_GLOBS": "",
+                    "INPUT_BASE_SHA": BASE,
                     "DETECT_HAS_CHANGES": detector,
                     "GITHUB_OUTPUT": str(output),
                 }

@@ -10,10 +10,9 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-CommitLookup = Callable[[str, str], str]
 PrLookup = Callable[[str, int], Mapping[str, Any]]
 
 
@@ -97,6 +96,8 @@ def contained_path(value: str, workspace: str) -> str:
     """Require a relative path with no existing ancestor outside the workspace."""
     if (
         not value
+        or value != value.strip()
+        or "\ufeff" in value
         or Path(value).is_absolute()
         or re.search(r"[\x00-\x1f\x7f\\]", value)
         or any(part in {"", ".", ".."} for part in value.split("/"))
@@ -139,7 +140,6 @@ def validate_inputs(inputs: Mapping[str, str]) -> None:
 def standardize_outputs(
     inputs: Mapping[str, str],
     payload: Mapping[str, Any],
-    lookup_commit: CommitLookup,
     lookup_pr: PrLookup,
 ) -> dict[str, str]:
     """Supplement pinned helper outputs without independently widening approval."""
@@ -148,10 +148,26 @@ def standardize_outputs(
     prefix = "CHECK_" if mode == "check" else "FIX_"
     repository = validate_repository(inputs.get(prefix + "REPO", ""))
     ref = validate_ref(inputs.get(prefix + "REF", ""))
-    sha = inputs.get("INPUT_SHA", "")
+    prepared_sha = validate_sha(inputs.get(prefix + "SHA", ""))
+    approved_sha = inputs.get("INPUT_SHA", "")
+    if approved_sha and approved_sha != prepared_sha:
+        raise ValueError("Prepared target differs from caller-approved SHA")
+    sha = prepared_sha
     number = inputs.get("CHECK_PR_NUMBER", "")
     base = inputs.get("CHECK_BASE_SHA", "") if mode == "check" else ""
     event = inputs["GITHUB_EVENT_NAME"]
+    requested_repo = inputs.get("INPUT_REPO", "")
+    if requested_repo and repository != validate_repository(requested_repo):
+        raise ValueError("Prepared repository differs from the requested repository")
+    requested_ref = inputs.get("INPUT_REF", "")
+    expected_ref = requested_ref
+    if mode == "fix" and event != "issue_comment" and (event != "pull_request" or requested_ref):
+        expected_ref = expected_ref.removeprefix("refs/heads/")
+    if requested_ref and ref != expected_ref:
+        raise ValueError("Prepared ref differs from the requested ref")
+    requested_base = inputs.get("INPUT_PR_BASE_SHA", "")
+    if requested_base and base != requested_base:
+        raise ValueError("Prepared base differs from the requested base SHA")
     if event == "issue_comment":
         issue = payload["issue"]
         if not isinstance(issue.get("pull_request"), Mapping):
@@ -193,12 +209,9 @@ def standardize_outputs(
             raise ValueError("Snapshot differs from event")
         sha = inputs["GITHUB_SHA"]
     else:
-        if not sha and repository != inputs["GITHUB_REPOSITORY"]:
-            raise ValueError("Cross-repository overrides require an approved SHA")
-        resolved = lookup_commit(repository, ref)
-        if sha and sha != resolved:
-            raise ValueError("Target branch moved")
-        sha = resolved
+        # The nested preparer resolves the mutable ref once and returns its SHA.
+        # Repeating that lookup here could replace the coherent prepared snapshot.
+        validate_sha(sha)
     validate_sha(sha)
     if mode == "fix":
         if event != "issue_comment" and (event != "pull_request" or inputs.get("INPUT_REF")):
@@ -268,11 +281,6 @@ def main() -> None:
     outputs = standardize_outputs(
         environment,
         payload,
-        lambda repo, ref: validate_sha(
-            github_get(f"/repos/{repo}/commits/{quote(ref, safe='')}?per_page=1", environment)[
-                "sha"
-            ]
-        ),
         lambda repo, number: github_get(f"/repos/{repo}/pulls/{number}", environment),
     )
     write_outputs(Path(environment["GITHUB_OUTPUT"]), outputs)
