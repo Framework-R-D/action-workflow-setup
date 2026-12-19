@@ -131,8 +131,10 @@ def validate_inputs(inputs: Mapping[str, str]) -> None:
     for key in ["INPUT_CHECKOUT_PATH", "INPUT_BUILD_PATH"]:
         if inputs.get(key):
             contained_path(inputs[key], inputs["GITHUB_WORKSPACE"])
-    if inputs.get("INPUT_PR_BASE_SHA") and not re.fullmatch(
-        r"[0-9a-f]{40}", inputs["INPUT_PR_BASE_SHA"]
+    if (
+        inputs.get("INPUT_MODE") == "check"
+        and inputs.get("INPUT_PR_BASE_SHA")
+        and not re.fullmatch(r"[0-9a-f]{40}", inputs["INPUT_PR_BASE_SHA"])
     ):
         raise ValueError("Invalid base SHA")
 
@@ -166,7 +168,7 @@ def standardize_outputs(
     if requested_ref and ref != expected_ref:
         raise ValueError("Prepared ref differs from the requested ref")
     requested_base = inputs.get("INPUT_PR_BASE_SHA", "")
-    if requested_base and base != requested_base:
+    if mode == "check" and requested_base and base != requested_base:
         raise ValueError("Prepared base differs from the requested base SHA")
     if event == "issue_comment":
         issue = payload["issue"]

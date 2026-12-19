@@ -188,6 +188,16 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.resolve({"INPUT_SHA": BASE})
 
+    def test_pr_base_sha_input_is_check_mode_only(self) -> None:
+        """Ignore the documented check-only base override in fix mode."""
+        outputs = self.resolve({"INPUT_PR_BASE_SHA": BASE})
+        self.assertEqual(outputs["base_sha"], BASE)
+        with self.assertRaisesRegex(ValueError, "requested base SHA"):
+            self.resolve({"INPUT_PR_BASE_SHA": "c" * 40})
+
+        outputs = self.resolve({"INPUT_MODE": "fix", "INPUT_PR_BASE_SHA": "not-a-sha"})
+        self.assertEqual(outputs["base_sha"], "")
+
     def test_missing_approval_moved_heads_and_overrides_fail_closed(self) -> None:
         """A metadata response cannot supply approval or change its identity."""
         for overrides in [
