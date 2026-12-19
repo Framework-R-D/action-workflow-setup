@@ -125,11 +125,11 @@ jobs:
         with:
           python-version: "3.12"
           version-file: workflow-tools/.github/format-tools/pyproject.toml
-      - name: Test action logic
+      - name: Run action tests
         working-directory: ${{ needs.setup.outputs.checkout_path }}
         run: >-
           uv run --project "$GITHUB_WORKSPACE/workflow-tools/.github/format-tools"
-          --locked --no-build python3 -m unittest discover -s tests -v
+          --locked --no-build pytest tests/ -v
 
   markdown-check:
     needs: setup
